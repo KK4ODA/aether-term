@@ -1054,7 +1054,7 @@ def test_download_base64_is_never_shown_half_way(qapp, win):
     assert "[FG] Saved a.bin (3 bytes" in text(win)
     saved = win._downloads_dir() / "a.bin"
     assert saved.read_bytes() == b"abc"
-    assert str(win._downloads_dir()).endswith("Downloads/Aether Term")
+    assert win._downloads_dir().parts[-2:] == ("Downloads", "Aether Term")
     assert text(win).endswith("\n> ") and "YWJj" not in text(win)
 
 
