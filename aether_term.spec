@@ -38,6 +38,7 @@ hiddenimports = [
     'config',
     'passwords',
     'auth',
+    'file_transfer',
     '_frozen',
     'gui',
     'gui.main_window',

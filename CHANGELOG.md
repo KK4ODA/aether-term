@@ -5,6 +5,43 @@ Format: [version] — YYYY-MM-DD, then a bulleted list of changes.
 
 ---
 
+## [Unreleased]
+
+Reviewed against Aether BBS `1.4.0`. The real BBS runs in the tests
+(`tests/test_local_test_bbs.py`, with `AETHER_BBS_DIR` set to a checkout).
+
+### Added
+
+- **File transfer.** `FG <area> <file>` downloads a file: the base64 is not
+  shown, the status bar shows progress, and the file is checked (size and
+  CRC-32) and saved in a downloads folder (default `~/Downloads/Aether
+  Term`, set in Settings → Terminal Setup). An existing file is never
+  overwritten. `FP <area> [file] [description]` and File → Upload File to
+  BBS upload a file picked on this PC. A file over the BBS's stated limit is
+  not sent. A Cancel button sends `CANCEL`. Both used to be listed in the
+  help without working: `FG` filled the screen with base64.
+- **Help → BBS Commands Reference** lists every command in the BBS's own
+  help, with its descriptions. `FA`, `FD`, `CHAT`, `SETPASS`, `SUB`, `KB`,
+  `BA`, `A`, `P` and `REGISTER` were missing.
+
+### Fixed
+
+- **Cancelling Winlink registration sends `;WLREG CANCEL`.** Cancelling or
+  closing the Winlink password window sent a bare `CANCEL`, which the BBS
+  ended registration on only as "something other than `;WLREG`". The
+  terminal now sends the protocol's own `;WLREG CANCEL`, which BBS 1.4.0
+  answers with "Registration cancelled." and a prompt.
+- **A late `;TRANSPORT` answer stays hidden.** Only an answer within 20 s
+  of `;TRANSPORT?` was hidden; on a slow VARA or Aether HF link it came
+  later and showed as `> ;TRANSPORT VARA_FM`. The first answer is now
+  hidden whenever it comes, until the user's first command.
+- **The CHAT indicator works with BBSs before 1.4.0**, which send "Joined
+  room X." and "Type /EXIT ..." on two lines, and "Left chat room." on exit.
+- **An idle screen no longer fills with prompts.** The BBS's 60 s idle
+  prompt is not added when the screen already ends in an empty `>` line.
+
+---
+
 ## [1.2.1] — 2026-11-21
 
 Reviewed against Aether HF `0.2.0-beta.168` (link protocol 13). See

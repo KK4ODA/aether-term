@@ -6,13 +6,15 @@ Aether BBS checkout on its path (it has a ``vara`` package of its own).
     python -I bbs_harness.py <bbs_dir> <cmd_port> <data_port> <work_dir>
                              [<user_call> <password>]
 
-Builds what the BBS's main.py builds for sessions — message store,
-access control, the modem instance manager and the session dispatcher —
-with one instance set up as the local test help says (Transport VARA FM,
-Host 127.0.0.1, the given ports, Auto Start off).  With a user and
-password the user is approved and has that password, so the BBS logs
-them in with its HMAC challenge.  Prints "STATE <name> WRONG=<n>" when
-the instance's modem state settles, then serves until stdin closes.
+Builds what the BBS's main.py builds for sessions (message store,
+access control, file library, chat rooms, the modem instance manager
+and the session dispatcher), with one instance set up as the local test
+help says (Transport VARA FM, Host 127.0.0.1, the given ports, Auto
+Start off).  With a user and password the user is TRUSTED (FP needs it),
+may upload, and has that password, so the BBS logs them in with its
+HMAC challenge.  The file library holds GENERAL/sample.bin
+(seed_file_bytes() below).  Prints "STATE <name> WRONG=<n>" when the
+instance's modem state settles, then serves until stdin closes.
 BBS log lines go to stderr.
 
 With <data_port> 0 the instance is a Soundmodem one instead, on the
@@ -37,6 +39,8 @@ from core.config import AppConfig, InstanceConfig        # noqa: E402
 from core.events import EventBus                          # noqa: E402
 from bbs.store import MessageStore                        # noqa: E402
 from bbs.access import AccessController, Role             # noqa: E402
+from bbs.filestore import FileStore                       # noqa: E402
+from bbs.converse import ConversationManager              # noqa: E402
 from bbs.dispatcher import SessionDispatcher              # noqa: E402
 from vara.instance_manager import ModemInstanceManager    # noqa: E402
 
@@ -63,11 +67,26 @@ store = MessageStore(cfg, event_bus=bus)
 store.initialize()
 access = AccessController(conn=store.conn, lock=store.lock, config=cfg, event_bus=bus)
 if user:
-    access.set_role(user, Role.APPROVED, changed_by="TEST")
+    access.set_role(user, Role.TRUSTED, changed_by="TEST")    # FP needs TRUSTED
     access.set_password(user, password)
+    cfg.file_upload.upload_whitelist = [user]
+
+
+def seed_file_bytes() -> bytes:
+    """GENERAL/sample.bin: every byte value, 10 kB (tests know it too)."""
+    return bytes(range(256)) * 40
+
+
+files = FileStore(cfg, event_bus=bus, access_controller=access)
+files.initialize()
+ok, why = files.commit_upload("GENERAL", "sample.bin", "N0SYS", "Test file",
+                              seed_file_bytes())
+assert ok, why
 
 im = ModemInstanceManager(cfg, bus)
-dispatcher = SessionDispatcher(cfg, im, store, bus, access_controller=access)
+dispatcher = SessionDispatcher(cfg, im, store, bus, access_controller=access,
+                               file_store=files,
+                               converse_manager=ConversationManager(bus))
 im.start_all()
 dispatcher.start()
 

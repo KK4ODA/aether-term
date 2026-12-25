@@ -7,6 +7,8 @@ at any dialog size.
 """
 
 import logging
+from pathlib import Path
+
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QTabWidget, QWidget,
     QFormLayout, QLineEdit, QSpinBox, QComboBox, QCheckBox,
@@ -17,6 +19,8 @@ from PyQt6.QtWidgets import (
 from config import (MODE_KISS, MODE_LOCAL_TEST, PTT_FLRIG, PTT_HAMLIB, PTT_METHODS,
                     PTT_OMNIRIG, PTT_VOX)
 from gui.hamlib_settings import HamlibSettingsGroup
+
+DEFAULT_DOWNLOADS_HINT = "~/Downloads/Aether Term"
 from gui.kiss_settings import KissSettingsGroup
 from gui.theme import hint_style, info_style, settings_scroll_style
 
@@ -221,6 +225,22 @@ class SettingsDialog(QDialog):
             "to install it. Help → Check for Updates works either way.")
         conn_form.addRow(self.check_updates_cb)
         layout.addWidget(conn_group)
+
+        # File transfers (FG downloads)
+        files_group = QGroupBox("File Transfers")
+        files_form = QFormLayout(files_group)
+        self.downloads_dir_input = QLineEdit()
+        self.downloads_dir_input.setPlaceholderText(DEFAULT_DOWNLOADS_HINT)
+        self.downloads_dir_input.setToolTip(
+            "Where files downloaded with FG are saved. Empty = the default\n"
+            "folder. An existing file is never overwritten: a number is added.")
+        browse = QPushButton("Browse...")
+        browse.clicked.connect(self._browse_downloads_dir)
+        row = QHBoxLayout()
+        row.addWidget(self.downloads_dir_input)
+        row.addWidget(browse)
+        files_form.addRow("Downloads folder:", row)
+        layout.addWidget(files_group)
 
         layout.addStretch()
 
@@ -696,6 +716,7 @@ class SettingsDialog(QDialog):
         self.session_logging_cb.setChecked(c.get("session_logging", True))
         self.show_ptt_cb.setChecked(c.get("show_ptt_events", False))
         self.check_updates_cb.setChecked(c.get("check_updates_on_startup", True))
+        self.downloads_dir_input.setText(c.get("downloads_dir", "") or "")
 
         # Modem tab
         self.fm_host.setText(c.get("vara_fm_host", "127.0.0.1"))
@@ -754,6 +775,12 @@ class SettingsDialog(QDialog):
         self._update_bw_groups()
         self._update_modem_groups()
 
+    def _browse_downloads_dir(self):
+        start = self.downloads_dir_input.text().strip() or str(Path.home())
+        d = QFileDialog.getExistingDirectory(self, "Downloads folder", start)
+        if d:
+            self.downloads_dir_input.setText(d)
+
     def _save_and_close(self):
         c = self.config
         c.set("my_callsign", self.callsign_input.text().upper().strip())
@@ -779,6 +806,7 @@ class SettingsDialog(QDialog):
         c.set("session_logging", self.session_logging_cb.isChecked())
         c.set("show_ptt_events", self.show_ptt_cb.isChecked())
         c.set("check_updates_on_startup", self.check_updates_cb.isChecked())
+        c.set("downloads_dir", self.downloads_dir_input.text().strip())
 
         c.set("vara_fm_host", self.fm_host.text())
         c.set("vara_fm_cmd_port", self.fm_cmd_port.value())

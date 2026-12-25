@@ -249,7 +249,7 @@ def test_protocol_lines_are_never_shown_half_way(qapp, win):
 
 def _expect_transport_reply(win):
     """As if ;TRANSPORT? had just gone out."""
-    win._transport_reply_until = time.monotonic() + 20
+    win._transport_reply_pending = True
 
 
 def test_transport_reply_is_hidden_and_the_prompt_shown_once(qapp, win):
@@ -302,7 +302,7 @@ def test_transport_line_later_in_the_session_is_shown(qapp, win):
     win._on_data_received("\r\n;TRANSPORT VARA_HF\r\n")    # the first was the answer
     assert ";TRANSPORT VARA_HF" in text(win)
     _expect_transport_reply(win)
-    win._transport_reply_until = time.monotonic() - 1        # asked too long ago
+    win._transport_reply_pending = False     # the user has typed a command since
     win._on_data_received(";TRANSPORT AETHER_HF\r\n")
     assert ";TRANSPORT AETHER_HF" in text(win)
     assert ";TRANSPORT VARA_FM" not in text(win)
@@ -981,3 +981,95 @@ def test_aether_hf_is_asked_to_close_never_killed(qapp, win, monkeypatch, os_nam
         assert proc.calls == ["terminate"]
     assert "Aether HF is still closing" in text(win)
     assert win._modem_procs == []
+
+
+# ── Compatibility with Aether BBS 1.4.0 and older ─────────────────────
+
+def test_transport_reply_hidden_however_late(qapp, win, monkeypatch):
+    """No time limit: on a slow link the answer can take over 20 s."""
+    win._on_data_received("Welcome\r\n> ")
+    _expect_transport_reply(win)
+    later = time.monotonic() + 600
+    monkeypatch.setattr(time, "monotonic", lambda: later)
+    win._on_data_received(";TRANSPORT VARA_FM\r\n\r\n> ")
+    assert text(win).endswith("Welcome\n> ")
+    assert ";TRANSPORT" not in text(win)
+    assert win.transport_label.text() == "BBS link: VARA_FM"
+
+
+def test_users_first_command_ends_the_wait_for_transport(qapp, win):
+    win._on_connect()
+    assert pump(qapp, until=lambda: "Welcome to the test BBS" in text(win), timeout=15)
+    _expect_transport_reply(win)                 # as if no answer had come yet
+    win._send_text("H")
+    assert not win._transport_reply_pending
+    win._on_data_received(";TRANSPORT VARA_HF\r\n")
+    assert ";TRANSPORT VARA_HF" in text(win)
+
+
+@pytest.mark.parametrize("enter,leave", [
+    # BBS 1.4.0
+    (["Joined room LOCAL. 1 user(s) here. Type /EXIT to leave, /WHO for member list."],
+     "*** Left chat room. Type H for help."),
+    # BBSs before 1.4.0: two lines, and no "***" on leaving
+    (["Joined room LOCAL. 1 user(s) here.", "Type /EXIT to leave, /WHO for member list."],
+     "Left chat room. Type H for help."),
+])
+def test_chat_indicator_new_and_old_bbs(qapp, win, enter, leave):
+    for line in enter:
+        win._on_data_received(line + "\r\n")
+    assert win._chat_label.text() == "CHAT: LOCAL" and not win._chat_label.isHidden()
+    win._on_data_received("*** N0CALL left LOCAL\r\n")          # someone else
+    assert not win._chat_label.isHidden()
+    win._on_data_received(leave + "\r\n")
+    assert win._chat_label.isHidden()
+
+
+def test_repeated_idle_prompts_collapse(qapp, win):
+    """The BBS sends "\\r\\n> " every 60 s while idle."""
+    win._on_data_received("Welcome\r\n> ")
+    for _ in range(3):
+        win._on_data_received("\r\n> ")
+    assert text(win).endswith("Welcome\n> "), text(win)[-60:]
+    # ...also when the line end and the prompt come apart
+    win._on_data_received("\r\n")
+    pump(qapp, 1.3)
+    win._on_data_received("> ")
+    assert text(win).endswith("Welcome\n> "), text(win)[-60:]
+    # Other text is never dropped
+    win._on_data_received("\r\nNew mail for KK4ODA\r\n> ")
+    win._on_data_received("\r\n> ")
+    assert text(win).endswith("Welcome\n> \nNew mail for KK4ODA\n> "), text(win)[-80:]
+
+
+def test_download_base64_is_never_shown_half_way(qapp, win):
+    from file_transfer import Download
+    win._transfer = Download("GENERAL", "a.bin")
+    win._on_data_received("\r\nFILE a.bin 3 352441c2\r\n(Type CANCEL within 10s to abort)\r\n")
+    assert "[FG] Receiving a.bin" in text(win)
+    win._on_data_received("YWJ")
+    pump(qapp, 1.3)
+    assert "YWJ" not in text(win)
+    win._on_data_received("j\r\nEOF a.bin\r\n> ")
+    assert "[FG] Saved a.bin (3 bytes" in text(win)
+    saved = win._downloads_dir() / "a.bin"
+    assert saved.read_bytes() == b"abc"
+    assert str(win._downloads_dir()).endswith("Downloads/Aether Term")
+    assert text(win).endswith("\n> ") and "YWJj" not in text(win)
+
+
+def test_commands_reference_has_the_bbs_commands(qapp, win):
+    html = win._commands_ref_html()
+    for cmd in ("FA", "FD", "CHAT [room]", "SETPASS", "SUB", "KB", "BA",
+                "<b>A</b>", "P &lt;n&gt;", "REGISTER"):
+        assert cmd in html, cmd
+
+
+def test_link_lost_mid_download_saves_nothing(qapp, win):
+    from file_transfer import Download
+    win._transfer = Download("GENERAL", "a.bin")
+    win._on_data_received("FILE a.bin 3 352441c2\r\nYWJj\r\n")
+    win._on_rf_disconnected()
+    assert "[FILE] The link went down; the transfer did not finish." in text(win)
+    assert win._transfer is None and win.transfer_progress.isHidden()
+    assert not (win._downloads_dir() / "a.bin").exists()
