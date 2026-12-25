@@ -1,6 +1,6 @@
 # Aether Term User Manual
 
-For Aether Term 1.2.1. Aether Term was called *VARA Term* before 1.1.
+For Aether Term 1.3.0. Aether Term was called *VARA Term* before 1.1.
 
 This manual covers day-to-day use of the program. The [README](../README.md) is the short
 version. Aether HF has its own [integration notes](AETHER_HF.md), building the Windows installer

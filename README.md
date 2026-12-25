@@ -39,6 +39,7 @@ checked out beside this repository.
   keying or sound card fault), modem identity check, link speed and session bandwidth
 - Automatic HMAC-SHA256 authentication — passwords never go over RF
 - Encrypted Winlink registration (WLREG) for checking email via BBS
+- File transfer with the Aether BBS: `FG` downloads and checks a file, `FP` uploads one
 - PTT for VARA HF (and Aether HF set to host-program keying) through OmniRig, Hamlib
   rigctld or FLrig; Connect stops if the chosen method can't reach the radio
 - Mode switching with modem auto-launch (VARA FM, VARA HF, Aether HF, Soundmodem)

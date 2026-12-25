@@ -5,7 +5,7 @@ Format: [version] — YYYY-MM-DD, then a bulleted list of changes.
 
 ---
 
-## [Unreleased]
+## [1.3.0] — 2026-12-25
 
 Reviewed against Aether BBS `1.4.0`. The real BBS runs in the tests
 (`tests/test_local_test_bbs.py`, with `AETHER_BBS_DIR` set to a checkout).

@@ -17,7 +17,7 @@
 ; ═══════════════════════════════════════════════════════════════
 
 #define MyAppName "Aether Term"
-#define MyAppVersion "1.2.1"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "KK4ODA"
 #define MyAppURL "https://github.com/KK4ODA/aether-term"
 #define MyAppExeName "Aether Term.exe"
