@@ -207,6 +207,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
 
     # Session
     "session_logging": True,
+    "downloads_dir": "",   # FG saves here; "" = ~/Downloads/Aether Term
     "show_ptt_events": False,  # hide PTT ON/OFF from terminal by default
     "target_history": [],  # recently connected callsigns (most recent first)
     "via_history": [],     # digipeaters used before (most recent first)

@@ -13,15 +13,16 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QComboBox, QStatusBar,
-    QFrame, QMessageBox, QInputDialog,
+    QFrame, QMessageBox, QInputDialog, QFileDialog, QProgressBar,
     QStyle, QStyleOptionComboBox,
 )
-from PyQt6.QtGui import QAction, QDesktopServices
+from PyQt6.QtGui import QAction, QDesktopServices, QTextCursor
 from PyQt6.QtCore import Qt, QRect, QTimer, QUrl, pyqtSlot
 
 from config import (Config, APP_NAME, APP_VERSION, MODE_VARA_FM,
@@ -33,6 +34,8 @@ from aether.control import (AetherMonitor, AetherQuery, AetherStatus,
                             AETHER_RELEASES_URL, AETHER_HOST_GUIDE_URL)
 from passwords import PasswordStore
 from auth import AuthInterceptor
+import file_transfer
+from file_transfer import Download, Upload, FG_COMMAND, FP_COMMAND
 from vara.modem import VARAModem, parse_digipeaters
 from vara.connection import ConnectionState, STATE_LABELS, STATE_COLORS
 from vara.ptt import PTTController
@@ -66,10 +69,11 @@ VIA_WIDTH_SAMPLE = "WD5EMA-15"     # the widest call the boxes must show
 # often mid-line, a second or more apart on a slow link.
 PARTIAL_LINE_DELAY_MS = 1000
 
-# How long after sending ;TRANSPORT? the BBS's answer is taken as the
-# reply to it, and hidden: a VARA FM round trip takes a few seconds, a
-# slow HF link longer.  Only the first ;TRANSPORT line counts.
-TRANSPORT_REPLY_WINDOW_S = 20.0
+# FP: how often the upload sends more base64, how many lines at a time,
+# and the modem buffer (VARA's BUFFER report, bytes) above which it waits
+UPLOAD_TICK_MS = 50
+UPLOAD_LINES_PER_TICK = 16
+UPLOAD_BUFFER_LIMIT = 4096
 
 # BBS protocol lines that can follow a prompt the BBS waited at: it sends
 # "> " with no line end, then ";TRANSPORT VARA_FM" or ";AUTH OK" arrives
@@ -77,6 +81,8 @@ TRANSPORT_REPLY_WINDOW_S = 20.0
 _PROTOCOL_LINE = re.compile(r";(?:AUTH|TRANSPORT|TACTICAL|WLREG)\b")
 # A bare prompt with a protocol line straight after it, in one read
 _BARE_PROMPT_THEN_PROTOCOL = re.compile(r"^(>\s?)(;.*)$")
+# Entering a chat room, on any Aether BBS: "Joined room LOCAL. 2 user(s) here."
+_CHAT_JOINED = re.compile(r"^Joined room (\S+)\.")
 
 # Connecting from a profile that switched modes: time for the modem program
 # just launched to open its ports.
@@ -132,7 +138,14 @@ class MainWindow(QMainWindow):
         self._data_ended_cr = False       # last data chunk ended in CR
         self._remote_eol = ""             # BBS line end once seen: "\r\n", "\r" or "\n"
         self._transport_query_pending = False
-        self._transport_reply_until = 0.0  # ;TRANSPORT? sent, reply hidden until then
+        # ;TRANSPORT? sent: its answer is hidden, however late, until the
+        # user's first command
+        self._transport_reply_pending = False
+        self._transfer = None              # the FG Download or FP Upload under way
+        self._modem_buffer = 0             # the modem's last BUFFER report
+        self._upload_timer = QTimer(self)
+        self._upload_timer.setInterval(UPLOAD_TICK_MS)
+        self._upload_timer.timeout.connect(self._upload_tick)
         self._reprompt: Optional[tuple] = None  # (prompt, "\n" + prompt) to drop
         self._held_prompt = ""         # a bare "> " the BBS is waiting at
         self._active_profile: Optional[dict] = None
@@ -196,6 +209,17 @@ class MainWindow(QMainWindow):
         disconnect_action = QAction("&Disconnect", self)
         disconnect_action.triggered.connect(self._on_disconnect)
         file_menu.addAction(disconnect_action)
+
+        file_menu.addSeparator()
+
+        upload_action = QAction("&Upload File to BBS...", self)
+        upload_action.triggered.connect(self._upload_from_menu)
+        file_menu.addAction(upload_action)
+
+        downloads_action = QAction("Open D&ownloads Folder", self)
+        downloads_action.triggered.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._downloads_dir()))))
+        file_menu.addAction(downloads_action)
 
         file_menu.addSeparator()
 
@@ -449,6 +473,18 @@ class MainWindow(QMainWindow):
             "The link type the BBS reports for this session (;TRANSPORT).")
         self.status_bar.addPermanentWidget(self.transport_label)
 
+        # File transfer (FG / FP) progress, shown while one runs
+        self.transfer_label = QLabel("")
+        self.transfer_progress = QProgressBar()
+        self.transfer_progress.setMaximumWidth(160)
+        self.transfer_progress.setTextVisible(True)
+        self.transfer_cancel_btn = QPushButton("Cancel")
+        self.transfer_cancel_btn.setToolTip("Stop the file transfer (sends CANCEL to the BBS)")
+        self.transfer_cancel_btn.clicked.connect(self._cancel_transfer)
+        for w in (self.transfer_label, self.transfer_progress, self.transfer_cancel_btn):
+            w.hide()
+            self.status_bar.addPermanentWidget(w)
+
         # Aether HF status from its control API (hidden in other modes)
         self.aether_label = QLabel("")
         self.aether_label.setToolTip("Aether HF modem status (control API).\nClick for details.")
@@ -653,7 +689,7 @@ class MainWindow(QMainWindow):
         # command.
         self._remote_eol = ""
         self._transport_query_pending = True
-        self._transport_reply_until = 0.0
+        self._transport_reply_pending = False
         self.transport_label.setText("")
         self.speed_label.setText("Speed: —")
         self._cleanup_timer.stop()  # cancel any stale cleanup timer
@@ -838,6 +874,7 @@ class MainWindow(QMainWindow):
         self.sn_graph.clear_data()
         self._chat_room = ""
         self._chat_label.hide()
+        self._end_transfer(("error", "[FILE] The link went down; the transfer did not finish."))
         # Release PTT (HF safety)
         if self.ptt.is_enabled:
             self.ptt.stop()
@@ -888,17 +925,42 @@ class MainWindow(QMainWindow):
         """Clear the terminal output window."""
         self.terminal.display.clear_terminal()
 
-    def _send_text(self, text: str):
-        """Send a line of text over RF, echo locally, and log."""
+    def _send_text(self, text: str, intercept: bool = True):
+        """Send a line of text over RF, echo locally, and log.
+
+        FG and FP start a file transfer (unless *intercept* is False: the
+        command was made by the upload menu).
+        """
         if self.modem.state != ConnectionState.CONNECTED:
             self.terminal.display.append_warning(
                 "Not connected — command not sent.")
             return
+        t = self._transfer
+        if isinstance(t, Upload) and t.state in (Upload.WAIT_INSTRUCTIONS, Upload.WAIT_GO,
+                                                 Upload.SENDING):
+            self.terminal.display.append_warning(
+                "[FP] An upload is under way: the command was not sent. "
+                "Press Cancel to stop the upload.")
+            return
+        download = None
+        if intercept and not self.auth.awaiting_result and t is None:
+            fp = FP_COMMAND.match(text)
+            fg = FG_COMMAND.match(text)
+            if fp and fp.group(1):
+                text = self._prepare_upload(fp.group(1), fp.group(2) or "", fp.group(3) or "")
+                if not text:
+                    return
+            elif fg:
+                download = Download(fg.group(1), fg.group(2))
+        # The user has typed: a ;TRANSPORT line from now on is shown
+        self._transport_reply_pending = False
         # A password typed at the BBS's login prompt is not shown or logged
         shown = "********" if self.auth.awaiting_result else text
         self.terminal.display.append_text(f"> {shown}\n", "dim")
         self.modem.send_data(text + self._line_end())
         self._log_line(f"> {shown}")
+        if download is not None:
+            self._transfer = download
 
     def _line_end(self) -> str:
         """Line end for what the user types: the BBS's own convention.
@@ -1034,7 +1096,7 @@ class MainWindow(QMainWindow):
         """Whether *proto* is (the start of) a protocol line we are waiting for."""
         def is_or_starts(word):
             return proto.startswith(word) or word.startswith(proto)
-        return ((is_or_starts(";TRANSPORT") and self._transport_reply_until > 0)
+        return ((is_or_starts(";TRANSPORT") and self._transport_reply_pending)
                 or (is_or_starts(";AUTH") and self.auth.awaiting_result))
 
     def _drop_reprompt(self) -> bool:
@@ -1073,9 +1135,17 @@ class MainWindow(QMainWindow):
         The text stays in the buffer: when the rest of the line comes, the
         whole line is processed and only the new part is displayed.
         """
+        if self._transfer is not None and self._transfer.hides_unfinished_line():
+            return                          # base64 of a download on its way
         buf = self._unfinished_line()
         if not buf or buf.startswith(";") or buf == self._partial_shown:
             return                          # ;protocol lines stay hidden
+        if not self._partial_shown and buf.strip() == ">" and self._screen_ends_in_bare_prompt():
+            # The BBS's idle prompt again: the empty "> " line on screen
+            # stands for it
+            self._collapse_onto_bare_prompt()
+            self._partial_shown = buf
+            return
         if self.auth.process_line(
                 buf, self.passwords.get_password(self._target, self._effective_callsign()),
                 self.config.get("auto_respond_hmac", True),
@@ -1092,6 +1162,12 @@ class MainWindow(QMainWindow):
         """
         if shown and not line.startswith(shown):
             shown = ""
+        if self._transfer is not None and self._feed_transfer(line):
+            if shown:
+                self.terminal.display.append_text("\n", "normal")
+            return
+        if not shown and line.strip() == ">" and self._screen_ends_in_bare_prompt():
+            return                          # a repeated idle prompt
         if shown and line == shown:
             # Nothing new: just end the screen line
             self.terminal.display.append_text("\n", "normal")
@@ -1160,6 +1236,10 @@ class MainWindow(QMainWindow):
         # Log
         self._log_line(line)
 
+        # A transfer the BBS ended with this line (OK, ERROR, "File not found")
+        if self._transfer is not None and self._transfer.done:
+            self._finish_transfer()
+
     def _handle_wlreg_challenge(self, nonce: str, bbs_password: Optional[str]):
         """Handle a ;WLREG NONCE challenge from the BBS.
 
@@ -1172,7 +1252,7 @@ class MainWindow(QMainWindow):
         if not bbs_password:
             self.terminal.display.append_error(
                 "[WLREG] No BBS password saved — cannot encrypt Winlink password")
-            self.modem.send_data("CANCEL\r\n")
+            self._send_wlreg_cancel()
             return
 
         # Prompt locally (not over RF)
@@ -1183,8 +1263,10 @@ class MainWindow(QMainWindow):
             QLineEdit.EchoMode.Password,
         )
         if not ok or not wl_pw.strip():
+            # Cancelled or closed: tell the BBS, which otherwise waits
+            # 2 minutes and takes the next command as the answer
             self.terminal.display.append_warning("[WLREG] Registration cancelled")
-            self.modem.send_data("CANCEL\r\n")
+            self._send_wlreg_cancel()
             return
 
         # Encrypt using shared BBS password + nonce
@@ -1192,6 +1274,13 @@ class MainWindow(QMainWindow):
         self.modem.send_data(f";WLREG {encrypted_hex}\r\n")
         self.terminal.display.append_system(
             "[WLREG] Encrypted Winlink password sent")
+
+    def _send_wlreg_cancel(self):
+        """Answer the BBS's ;WLREG NONCE with ;WLREG CANCEL (BBS 1.4.0 and
+        later reply "Registration cancelled." and prompt)."""
+        if self.modem.state == ConnectionState.CONNECTED:
+            self.modem.send_data(";WLREG CANCEL" + self._line_end())
+            self._log_line("> ;WLREG CANCEL")
 
     # ── State management ───────────────────────────────────────────
 
@@ -1313,6 +1402,12 @@ class MainWindow(QMainWindow):
             self.terminal.display.append_error(
                 "[MODEM] The modem's sound card would not open — it can neither "
                 "hear nor transmit. Check the audio device in the modem's setup.")
+        elif upper.startswith("BUFFER"):
+            # Bytes the modem still has to send: paces an FP upload
+            try:
+                self._modem_buffer = int(upper.split()[1])
+            except (IndexError, ValueError):
+                pass
         elif upper.startswith("PTT"):
             # PTT events are noisy during normal operation — only show
             # if the user has opted in via settings
@@ -1955,48 +2050,67 @@ class MainWindow(QMainWindow):
             f"<p>Built with Python and PyQt6.</p>"
         )
 
+    # The BBS's own HELP_TEXT (aether-bbs bbs/interactive.py, 1.4.0), by group;
+    # FG and FP say what Aether Term does with them
+    COMMANDS_REF = (
+        ("Messages", (
+            ("L [area]", "List personal messages"),
+            ("R &lt;n&gt;", "Read message n"),
+            ("S &lt;call&gt;", "Send local message (held for RF pickup)"),
+            ("SW &lt;call&gt;", "Send via Winlink CMS"),
+            ("S user@addr", "Send via Winlink (email addresses always route to CMS)"),
+            ("K &lt;n&gt;", "Kill (delete) your message n"),
+            ("KA", "Kill ALL messages (sysop only)"),
+            ("A", "List message areas"),
+            ("U", "Your personal messages"),
+            ("N", "New messages since last login"),
+        )),
+        ("Bulletins", (
+            ("LB [area]", "List bulletins (all areas or one area)"),
+            ("RB &lt;n&gt;", "Read bulletin n"),
+            ("SB &lt;group&gt;", "Send bulletin to group (ALL, WX, LOCAL, DX ...)"),
+            ("SUB &lt;group&gt;", "Send URGENT bulletin (flagged for immediate attention)"),
+            ("KB &lt;n&gt;", "Kill your bulletin n (sysop: any)"),
+            ("BA", "List bulletin areas"),
+        )),
+        ("Files", (
+            ("FA", "List file areas"),
+            ("FL [area]", "List files"),
+            ("FG &lt;area&gt; &lt;file&gt;", "Download a file (saved to your downloads folder)"),
+            ("FP &lt;area&gt; [file] [desc]", "Upload a file (pick it on this PC; also File menu)"),
+            ("FD &lt;area&gt; &lt;file&gt;", "Delete a file (own uploads; sysop: any)"),
+        )),
+        ("Chat", (
+            ("CH", "Chat with sysop (if available)"),
+            ("CHAT [room]", "Join multi-user chat room (default: LOCAL)"),
+        )),
+        ("Winlink", (
+            ("WL", "Check Winlink CMS for your mail (on-demand)"),
+            ("WLREG", "Register for Winlink email forwarding"),
+            ("WLOFF", "Unregister from Winlink forwarding"),
+            ("TACTICAL &lt;addr&gt;", "Set tactical address for WL/send (TACTICAL OFF to clear)"),
+        )),
+        ("Other", (
+            ("MH", "MHeard - recently heard stations"),
+            ("I", "BBS info"),
+            ("P &lt;n&gt;", "Set pager lines (default 20)"),
+            ("SETPASS &lt;pw&gt;", "Set or change your login password"),
+            ("REGISTER", "Request access (if not yet registered)"),
+            ("B / 73", "Bye"),
+            ("H / ?", "This help"),
+        )),
+    )
+
+    def _commands_ref_html(self) -> str:
+        parts = []
+        for group, rows in self.COMMANDS_REF:
+            parts.append(f"<h3>{group}</h3><table>")
+            parts += [f"<tr><td><b>{cmd}</b></td><td>{desc}</td></tr>" for cmd, desc in rows]
+            parts.append("</table>")
+        return "".join(parts)
+
     def _show_commands_ref(self):
-        QMessageBox.information(self, "BBS Commands Reference",
-            "<h3>Messages</h3>"
-            "<table>"
-            "<tr><td><b>L</b></td><td>List messages</td></tr>"
-            "<tr><td><b>R #</b></td><td>Read message by number</td></tr>"
-            "<tr><td><b>S call</b></td><td>Send local message (RF pickup)</td></tr>"
-            "<tr><td><b>SW call</b></td><td>Send via Winlink CMS</td></tr>"
-            "<tr><td><b>S user@addr</b></td><td>Send email via Winlink</td></tr>"
-            "<tr><td><b>K #</b></td><td>Delete message</td></tr>"
-            "<tr><td><b>KA</b></td><td>Delete ALL messages (sysop)</td></tr>"
-            "<tr><td><b>U</b></td><td>Your messages</td></tr>"
-            "<tr><td><b>N</b></td><td>New messages</td></tr>"
-            "</table>"
-            "<h3>Bulletins</h3>"
-            "<table>"
-            "<tr><td><b>LB</b></td><td>List bulletins</td></tr>"
-            "<tr><td><b>RB #</b></td><td>Read bulletin</td></tr>"
-            "<tr><td><b>SB group</b></td><td>Post bulletin</td></tr>"
-            "</table>"
-            "<h3>Files</h3>"
-            "<table>"
-            "<tr><td><b>FL</b></td><td>List files</td></tr>"
-            "<tr><td><b>FG area file</b></td><td>Download file</td></tr>"
-            "<tr><td><b>FP area file</b></td><td>Upload file</td></tr>"
-            "</table>"
-            "<h3>Winlink</h3>"
-            "<table>"
-            "<tr><td><b>WL</b></td><td>Check Winlink CMS for mail</td></tr>"
-            "<tr><td><b>WLREG</b></td><td>Register for Winlink email</td></tr>"
-            "<tr><td><b>WLOFF</b></td><td>Unregister from Winlink</td></tr>"
-            "<tr><td><b>TACTICAL addr</b></td><td>Set tactical address for WL/send</td></tr>"
-            "</table>"
-            "<h3>Other</h3>"
-            "<table>"
-            "<tr><td><b>H</b></td><td>Help</td></tr>"
-            "<tr><td><b>I</b></td><td>Station info</td></tr>"
-            "<tr><td><b>MH</b></td><td>Heard stations</td></tr>"
-            "<tr><td><b>CH</b></td><td>Chat with sysop</td></tr>"
-            "<tr><td><b>B</b></td><td>Disconnect</td></tr>"
-            "</table>"
-        )
+        QMessageBox.information(self, "BBS Commands Reference", self._commands_ref_html())
 
     def _send_auth_response(self, response: str):
         """Send auth response after a brief delay for VARA FM turnaround."""
@@ -2329,6 +2443,205 @@ class MainWindow(QMainWindow):
         if hasattr(old, "shutdown"):
             old.shutdown()                  # local test: stop listening
 
+    # ── File transfer (FG / FP) ──────────────────────────────────────
+
+    def _downloads_dir(self) -> Path:
+        """Where FG saves files: the folder chosen in Settings, else
+        ~/Downloads/Aether Term."""
+        chosen = (self.config.get("downloads_dir", "") or "").strip()
+        return Path(chosen).expanduser() if chosen else Path.home() / "Downloads" / APP_NAME
+
+    def _pick_upload_file(self, suggested: str = "") -> str:
+        """Ask for the local file to upload; "" when none is chosen."""
+        start = str(Path.home() / suggested) if suggested else str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(self, "File to upload to the BBS", start)
+        return path
+
+    def _prepare_upload(self, area: str, name: str, description: str) -> str:
+        """The user typed FP: pick the file, and return the FP command to
+        send ("" to send nothing)."""
+        path = self._pick_upload_file(name)
+        if not path:
+            self.terminal.display.append_warning("[FP] No file chosen: nothing sent.")
+            return ""
+        return self._start_upload(path, area, name, description)
+
+    def _start_upload(self, path: str, area: str, name: str, description: str) -> str:
+        """Set up the upload of *path*; returns the FP command, or ""."""
+        bbs_name = file_transfer.bbs_filename(name or Path(path).name)
+        if not bbs_name:
+            self.terminal.display.append_error(
+                f"[FP] {name or Path(path).name!r} has no letters or digits the BBS "
+                "accepts in a file name.")
+            return ""
+        try:
+            up = Upload(Path(path), area, bbs_name, description)
+        except OSError as e:
+            self.terminal.display.append_error(f"[FP] Cannot read {path}: {e}")
+            return ""
+        self._transfer = up
+        self.terminal.display.append_system(
+            f"[FP] Uploading {path} as {up.area}/{bbs_name} ({up.size} bytes).")
+        self._show_transfer_widgets(f"FP {bbs_name}")
+        cmd = f"FP {up.area} {bbs_name}"
+        return f"{cmd} {description}" if description else cmd
+
+    def _upload_from_menu(self):
+        """File → Upload File to BBS: pick a file and an area, send FP."""
+        if self.modem.state != ConnectionState.CONNECTED:
+            self.terminal.display.append_warning("Not connected — connect to the BBS first.")
+            return
+        if self._transfer is not None:
+            self.terminal.display.append_warning("A file transfer is already under way.")
+            return
+        path = self._pick_upload_file()
+        if not path:
+            return
+        area, ok = QInputDialog.getText(
+            self, "Upload File", "File area on the BBS (FA lists them):", text="GENERAL")
+        if not ok or not area.strip():
+            return
+        cmd = self._start_upload(path, area.strip().split()[0], "", "")
+        if cmd:
+            self._send_text(cmd, intercept=False)
+
+    def _show_transfer_widgets(self, label: str):
+        self.transfer_label.setText(label)
+        self.transfer_progress.setValue(0)
+        self.transfer_cancel_btn.setEnabled(True)
+        for w in (self.transfer_label, self.transfer_progress, self.transfer_cancel_btn):
+            w.show()
+
+    def _update_transfer_progress(self):
+        t = self._transfer
+        if t is None:
+            return
+        done = t.received if isinstance(t, Download) else t.sent
+        self.transfer_progress.setMaximum(max(t.size, 1))
+        self.transfer_progress.setValue(min(done, max(t.size, 1)))
+        self.transfer_cancel_btn.setEnabled(t.can_cancel())
+
+    def _feed_transfer(self, line: str) -> bool:
+        """Give a BBS line to the transfer under way.  True when the line
+        is the transfer's own and is not shown."""
+        t = self._transfer
+        was_waiting = isinstance(t, Download) and t.state == Download.WAIT_HEADER
+        consumed = t.feed(line)
+        if was_waiting and t.state == Download.ANNOUNCED:
+            self.terminal.display.append_system(
+                f"[FG] Receiving {t.name} from {t.area}: {t.size} bytes, CRC-32 {t.crc}. "
+                "Press Cancel within 10 s to stop it.")
+            self._show_transfer_widgets(f"FG {t.name}")
+        self._flush_transfer_outgoing()
+        if isinstance(t, Upload) and t.state == Upload.SENDING \
+                and not self._upload_timer.isActive():
+            self._modem_buffer = 0
+            self._upload_timer.start()
+        self._update_transfer_progress()
+        if consumed and t.done:
+            self._finish_transfer()
+        return consumed
+
+    def _flush_transfer_outgoing(self):
+        t = self._transfer
+        if not isinstance(t, Upload) or not t.outgoing:
+            return
+        for out in t.outgoing:
+            self.modem.send_data(out + self._line_end())
+            self._log_line(f"> {out}")
+        t.outgoing = []
+
+    def _upload_tick(self):
+        """Send the next base64 lines of an FP, while the modem keeps up."""
+        t = self._transfer
+        if not isinstance(t, Upload) or t.state != Upload.SENDING \
+                or self.modem.state != ConnectionState.CONNECTED:
+            self._upload_timer.stop()
+            return
+        if self._modem_buffer > UPLOAD_BUFFER_LIMIT:
+            return                          # the modem still has plenty to send
+        lines = t.next_lines(UPLOAD_LINES_PER_TICK)
+        if lines:
+            eol = self._line_end()
+            self.modem.send_data("".join(x + eol for x in lines))
+        if t.state != Upload.SENDING:
+            self._upload_timer.stop()
+            self._log_line(f"> ({t.sent_lines} base64 lines) EOF")
+        self._update_transfer_progress()
+
+    def _cancel_transfer(self):
+        """The Cancel button: send CANCEL while the BBS listens for it."""
+        t = self._transfer
+        if t is None:
+            return
+        out = t.cancel()
+        if out and self.modem.state == ConnectionState.CONNECTED:
+            self._upload_timer.stop()
+            self.modem.send_data(out + self._line_end())
+            self._log_line(f"> {out}")
+            self.terminal.display.append_warning(
+                f"[{'FG' if isinstance(t, Download) else 'FP'}] Cancelling...")
+        elif isinstance(t, Download) and t.discard:
+            self.terminal.display.append_warning(
+                "[FG] The BBS does not stop mid-file: the rest is received "
+                "and thrown away.")
+        self._update_transfer_progress()
+
+    def _end_transfer(self, outcome: tuple):
+        """Stop the transfer under way (the link went down)."""
+        if self._transfer is None:
+            return
+        if isinstance(self._transfer, Download) and \
+                self._transfer.state == Download.WAIT_HEADER:
+            outcome = None                  # FG sent, no transfer had begun
+        self._transfer.state = self._transfer.DONE
+        self._transfer.outcome = outcome
+        if isinstance(self._transfer, Download):
+            self._transfer.data = None
+        self._finish_transfer()
+
+    def _finish_transfer(self):
+        """Report how the transfer ended, save a download, tidy up."""
+        t, self._transfer = self._transfer, None
+        self._upload_timer.stop()
+        for w in (self.transfer_label, self.transfer_progress, self.transfer_cancel_btn):
+            w.hide()
+        if t is None or t.outcome is None:
+            return
+        kind, msg = t.outcome
+        if isinstance(t, Download) and kind == "success" and t.data is not None:
+            try:
+                path = file_transfer.save_new_file(self._downloads_dir(), t.name, t.data)
+                msg = (f"[FG] Saved {t.name} ({t.size} bytes, CRC-32 {t.crc} checked) "
+                       f"to {path}")
+            except OSError as e:
+                kind, msg = "error", f"[FG] {t.name} arrived intact but could not be saved: {e}"
+        show = {"success": self.terminal.display.append_success,
+                "warning": self.terminal.display.append_warning,
+                "error": self.terminal.display.append_error}.get(
+                    kind, self.terminal.display.append_system)
+        show(msg)
+        self._log_line(msg)
+
+    def _screen_ends_in_bare_prompt(self) -> bool:
+        """Whether the screen ends in an empty "> " line (shown, finished
+        or not)."""
+        last = self.terminal.display.document().lastBlock()
+        if last.text().strip() == ">":
+            return True
+        prev = last.previous()
+        return last.text() == "" and prev.isValid() and prev.text().strip() == ">"
+
+    def _collapse_onto_bare_prompt(self):
+        """Take back the line end after the empty "> " line at the end of
+        the screen, so the prompt there is the unfinished line again."""
+        display = self.terminal.display
+        last = display.document().lastBlock()
+        if last.text() == "":
+            cursor = display.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor.deletePreviousChar()
+
     # ── Transport detection ──────────────────────────────────────────
 
     def _query_transport(self):
@@ -2336,21 +2649,17 @@ class MainWindow(QMainWindow):
         if self.modem.state != ConnectionState.CONNECTED:
             return
         self.modem.send_data(";TRANSPORT?\r\n")
-        self._transport_reply_until = time.monotonic() + TRANSPORT_REPLY_WINDOW_S
+        self._transport_reply_pending = True
 
     def _is_transport_reply(self, line: str) -> bool:
-        """Whether *line* answers our ;TRANSPORT? (the first ;TRANSPORT
-        line soon after it).  Any other ;TRANSPORT line is shown."""
-        if not line.startswith(";TRANSPORT ") or not self._transport_reply_until:
-            return False
-        if time.monotonic() > self._transport_reply_until:
-            self._transport_reply_until = 0.0
-            return False
-        return True
+        """Whether *line* answers our ;TRANSPORT?: the first ;TRANSPORT
+        line after it, however late (a slow VARA or Aether link), until the
+        user's first command.  Any other ;TRANSPORT line is shown."""
+        return line.startswith(";TRANSPORT ") and self._transport_reply_pending
 
     def _on_transport_reply(self, line: str):
         """The BBS answered ;TRANSPORT?: show its link type in the status bar."""
-        self._transport_reply_until = 0.0
+        self._transport_reply_pending = False
         label = line[len(";TRANSPORT "):].strip()
         log.info(f"BBS transport: {label}")
         self.transport_label.setText(f"BBS link: {label}")
@@ -2394,14 +2703,22 @@ class MainWindow(QMainWindow):
     # ── Chat / converse mode indicator ────────────────────────────────
 
     def _check_chat_enter(self, line: str):
-        """Detect entry into a chat room and show indicator."""
-        if "Joined room" in line and "Type /EXIT" in line:
+        """Detect entry into a chat room and show indicator.
+
+        BBS 1.4.0 sends "Joined room X. N user(s) here. Type /EXIT ..." on
+        one line; older BBSs put "Type /EXIT ..." on a line of its own.
+        """
+        m = _CHAT_JOINED.match(line.strip())
+        if m or ("Joined room" in line and "Type /EXIT" in line):
             # Extract room name: "Joined room ROOMNAME. N user(s) here."
-            try:
-                room = line.split("Joined room")[1].split(".")[0].strip()
-            except (IndexError, ValueError):
-                room = "CHAT"
-            self._chat_room = room
+            if m:
+                room = m.group(1)
+            else:
+                try:
+                    room = line.split("Joined room")[1].split(".")[0].strip()
+                except (IndexError, ValueError):
+                    room = "CHAT"
+            self._chat_room = room or "CHAT"
             self._chat_label.setText(f"CHAT: {room}")
             self._chat_label.show()
 
@@ -2409,6 +2726,7 @@ class MainWindow(QMainWindow):
         """Detect exit from a chat room and clear indicator."""
         if self._chat_room and ("left the room" in line.lower()
                                 or "Chat ended" in line
+                                or "Left chat room" in line          # BBS before 1.4.0
                                 or line.strip().startswith("*** Left")):
             self._chat_room = ""
             self._chat_label.hide()

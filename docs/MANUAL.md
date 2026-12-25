@@ -46,6 +46,7 @@ What it adds on top of a plain terminal:
 - **Automatic login** to BBSes that use HMAC-SHA256 challenge-response (the Aether BBS does).
   The password is stored on your PC and never goes over the air.
 - **Encrypted Winlink registration** (`WLREG`) for checking Winlink mail through the BBS.
+- **File transfer** with the Aether BBS: `FG` downloads a file and checks it, `FP` uploads one.
 - **Radio keying for VARA HF** through OmniRig, Hamlib rigctld or FLrig.
 - **Aether HF status and pre-call checks** read from Aether HF's control API.
 - Connection **profiles**, **macro buttons**, target and digipeater **history**, an S/N graph,
@@ -104,6 +105,7 @@ To build the installer or portable zip yourself, see [BUILD_GUIDE.md](BUILD_GUID
 | Hamlib downloaded by Aether Term | `%APPDATA%\Aether Term\hamlib\` | `~/.config/Aether Term/hamlib/` |
 | Program log (`aether-term.log`) | `%USERPROFILE%\Aether Term\logs\` | `~/Aether Term/logs/` |
 | Session logs | same `logs` folder | same `logs` folder |
+| Files downloaded with `FG` | `%USERPROFILE%\Downloads\Aether Term\` | `~/Downloads/Aether Term/` |
 
 The program log rotates at 2 MB and keeps 5 old copies. Settings and passwords are written
 through a temporary file and then renamed, so a crash mid-save leaves the old file intact.
@@ -189,6 +191,8 @@ macro bar, the S/N graph, and the status bar.
 |---|---|---|
 | File | Connect (Ctrl+Shift+C) | Same as the Connect button; unavailable while a call is under way |
 | | Disconnect | Same as the Disconnect button |
+| | Upload File to BBS... | Pick a file on this PC and a file area, then upload it (`FP`). See [9.5](#95-file-transfers-fg-and-fp). |
+| | Open Downloads Folder | Opens the folder `FG` saves files to |
 | | Exit (Ctrl+Q) | Closes Aether Term (and any modem program it started) |
 | Settings | Terminal Setup... | Settings, Terminal Setup tab |
 | | Modem Configuration... | Settings, Modem Configuration tab |
@@ -199,7 +203,7 @@ macro bar, the S/N graph, and the status bar.
 | | Host Program Setup Guide | Aether HF's guide to host programs, on GitHub |
 | | Download Aether HF | Aether HF's Releases page |
 | Help | About Aether Term | Version and credits |
-| | BBS Commands Reference | A short list of common Aether BBS commands (messages, bulletins, files, Winlink, other) |
+| | BBS Commands Reference | The Aether BBS commands, with the BBS's own descriptions (messages, bulletins, files, chat, Winlink, other) |
 | | Check for Updates... | See [Updates](#24-updates) |
 
 ### 4.2 Connection bar, row 1
@@ -251,6 +255,10 @@ A prompt the BBS leaves without a line end (such as `>` or `4 Back:`) is shown a
 short and ends in `>` or `:`, otherwise after the BBS has been quiet for one second. When the
 rest of the line arrives, it continues on the same screen line.
 
+While a session is idle, the BBS sends a fresh `>` prompt every 60 seconds. When the screen already
+ends in an empty `>` line, the new prompt is not added, so an idle screen does not fill with
+prompts. Nothing else the BBS sends is dropped.
+
 ### 4.5 Macro bar
 
 The **Quick:** bar under the command line holds up to 8 macro buttons. Clicking one sends its
@@ -291,6 +299,7 @@ From left to right:
 | TX | `● TX` in red while Aether Term is keying the radio (VARA HF, or Aether HF with host-program keying). Not shown with *None (VOX)* or when the modem keys the radio itself. |
 | UPDATE | Shown when an update is available. Click it. |
 | CHAT | `CHAT: <room>` while you are in a chat room on the BBS |
+| File transfer | `FG <file>` or `FP <file>`, a progress bar and a **Cancel** button while a file transfer runs. See [9.5](#95-file-transfers-fg-and-fp). |
 
 The window title shows the callsign you connect as, for example `Aether Term — KK4ABC-7`. In
 Local test mode it reads `Aether Term — LOCAL TEST — not on the air as <call>`.
@@ -723,8 +732,10 @@ and Aether Term sends it encrypted:
    `;WLREG <hex>`, and prints "[WLREG] Encrypted Winlink password sent".
 
 A saved BBS password is required. Without one, Aether Term prints "[WLREG] No BBS password saved
-— cannot encrypt Winlink password" and sends `CANCEL`. Cancelling the window, or leaving it empty,
-also sends `CANCEL` ("[WLREG] Registration cancelled").
+— cannot encrypt Winlink password" and sends `;WLREG CANCEL`. Cancelling or closing the window,
+or leaving it empty, also sends `;WLREG CANCEL` ("[WLREG] Registration cancelled"). The Aether
+BBS 1.4.0 answers "Registration cancelled." and a prompt at once; without that answer the BBS would
+wait two minutes and take your next command as the password.
 
 ---
 
@@ -804,6 +815,7 @@ for its tooltip.
 | | Enable session logging | On | See [7.4](#74-session-logs) |
 | | Show PTT ON/OFF events in terminal | Off | Prints the modem's `PTT ON` / `PTT OFF` lines in dim grey |
 | | Check for updates at startup | On | See [2.4](#24-updates) |
+| File Transfers | Downloads folder | (empty) | Where `FG` saves files. Empty means `~/Downloads/Aether Term` (on Windows, `Downloads\Aether Term` in your user folder). **Browse...** picks a folder. |
 
 ### 8.2 Modem Configuration
 
@@ -931,8 +943,10 @@ example `;TRANSPORT VARA_FM`. Aether Term hides that answer and shows it in the 
 `BBS link: VARA_FM`.
 
 BBSes that end lines with a bare CR, such as BPQ nodes, are never sent `;TRANSPORT?`, because
-they would take it as a bad command. Only the first `;TRANSPORT` line within 20 seconds of the
-question is hidden; any other `;TRANSPORT` line is shown as normal text.
+they would take it as a bad command. The first `;TRANSPORT` line after the question is hidden,
+however long it takes: on a slow VARA or Aether HF link the answer can come well after the
+greeting. Once you have typed a command, a `;TRANSPORT` line is shown as normal text. The Aether
+BBS 1.4.0 also answers in guest and pending sessions.
 
 ### 9.2 Tactical address
 
@@ -950,17 +964,57 @@ BBS's own `TACTICAL addr` command by typing it.
 
 ### 9.3 Chat rooms
 
-When the BBS says you joined a room (a line with "Joined room *NAME*." and "Type /EXIT"), the
-status bar shows `CHAT: NAME`. It disappears when the BBS says you left the room, when the chat
-ends, or when the session ends.
+When the BBS says you joined a room (a line starting "Joined room *NAME*."), the status bar shows
+`CHAT: NAME`. It disappears when the BBS says you left the room ("*** Left chat room." from the
+Aether BBS 1.4.0, "Left chat room." from older versions), when the chat ends, or when the session
+ends.
 
 ### 9.4 Commands
 
-**Help → BBS Commands Reference** lists the common Aether BBS commands: `L`, `R #`, `S call`,
-`SW call`, `K #`, `N`, `LB`, `RB #`, `FL`, `FG`, `WL`, `WLREG`, `TACTICAL`, `H`, `I`, `MH`, `CH`,
-`B` and more. The BBS's own `H` command is the authority for what it supports.
+**Help → BBS Commands Reference** lists the commands in the Aether BBS 1.4.0 help, with the BBS's
+own descriptions: messages (`L`, `R`, `S`, `SW`, `K`, `KA`, `A`, `U`, `N`), bulletins (`LB`, `RB`,
+`SB`, `SUB`, `KB`, `BA`), files (`FA`, `FL`, `FG`, `FP`, `FD`), chat (`CH`, `CHAT`), Winlink (`WL`,
+`WLREG`, `WLOFF`, `TACTICAL`) and others (`MH`, `I`, `P`, `SETPASS`, `REGISTER`, `B`, `H`). The
+BBS's own `H` command is the authority for what it supports.
 
-### 9.5 Session length
+### 9.5 File transfers (FG and FP)
+
+Files move over the session you are in; no second connection is made. The Aether BBS sends and
+receives them as base64 text in lines of 60 characters, checked with a CRC-32 of the file.
+
+**Download.** Type `FG <area> <file>` (for example `FG GENERAL net-schedule.txt`). The BBS
+announces the file, and Aether Term prints:
+
+    [FG] Receiving net-schedule.txt from GENERAL: 2048 bytes, CRC-32 1a2b3c4d. Press Cancel within 10 s to stop it.
+
+The BBS waits 10 seconds for a cancel, then sends the file. The status bar shows the progress; the
+base64 lines are not shown. When the file is complete, Aether Term checks its size and CRC-32 and
+saves it in the downloads folder ([8.1](#81-terminal-setup)):
+
+    [FG] Saved net-schedule.txt (2048 bytes, CRC-32 1a2b3c4d checked) to C:\Users\you\Downloads\Aether Term\net-schedule.txt
+
+An existing file is never overwritten: the second copy is saved as `net-schedule (2).txt`. A file
+whose size or CRC-32 does not match is not saved, and the message names the mismatch. **Cancel**
+in the first 10 seconds sends `CANCEL`, and the BBS stops. After that the BBS does not listen
+until the file has been sent: **Cancel** then receives the rest and throws it away.
+
+**Upload.** Use **File → Upload File to BBS...**, or type `FP <area> [file] [description]`. Either
+way you pick the file on your PC. The file is stored on the BBS under the name you typed, or the
+name of the file you picked; a space becomes `_`, and characters other than letters, digits, `.`,
+`_` and `-` are left out. Aether Term sends `FP`, answers the BBS's instructions with
+`PUTFILE <area> <file> <size> <crc32> [description]`, waits for `GO`, and sends the file. The BBS
+answers `OK <file> (...) stored in <AREA>.` or a line starting `ERROR`, and both are shown.
+
+The BBS states its size limit ("Max size: 5 MB."). A larger file is not sent: Aether Term sends
+`CANCEL` and prints the limit. **Cancel** sends `CANCEL` at any point until the whole file has been
+sent. While an upload runs, typed commands are not sent. Uploading needs the TRUSTED role on the
+Aether BBS, and the sysop may limit uploads to some callsigns and file types; the BBS's answer
+says which.
+
+If the link goes down during a transfer, Aether Term prints "[FILE] The link went down; the
+transfer did not finish." and saves nothing.
+
+### 9.6 Session length
 
 Aether Term has no idle timer of its own: it keeps a session open until you disconnect, the BBS
 or the modem ends it, or the modem link is lost. When the BBS ends the session, you see
@@ -1018,6 +1072,11 @@ or the modem ends it, or the modem link is lost. When the BBS ends the session, 
 | `[AUTH] No saved password — manual auth required` | See [6.3](#63-no-saved-password). |
 | `[AUTH] Authentication FAILED ✗ — check saved password` | The saved password is wrong for this BBS, or a different entry was used (check the lookup order in [6.2](#62-saving-passwords)). |
 | `[WLREG] No BBS password saved — cannot encrypt Winlink password` | Save the BBS password first. |
+| `[FG] <file>: size mismatch ...` / `[FG] <file>: CRC mismatch ...` | The file arrived damaged and was not saved. Download it again. |
+| `[FG] <file> arrived intact but could not be saved: ...` | The downloads folder is missing or read-only. Choose another in **Settings → Terminal Setup → File Transfers**. |
+| `[FP] <file> is <n> bytes; the BBS takes at most <n> MB. Not sent.` | The file is over the BBS's limit. |
+| `[FP] Upload of <file> refused by the BBS.` / `[FP] Upload of <file> failed.` | The BBS's own line above says why (unknown area, no permission, file type not accepted, quota). |
+| `[FP] An upload is under way: the command was not sent.` | Wait for the upload to finish, or press **Cancel**. |
 | `Not connected — command not sent.` | A macro was clicked with no session. |
 | `Disconnect before switching to ...` | Mode changes are locked during a call. (In Settings the mode buttons are greyed out then.) |
 | `Hamlib is set to its Dummy rig, which keys no radio. ...` | Choose your radio's model in **Settings → Modem Configuration → HF PTT Control → Rig Model**. |
